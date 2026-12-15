@@ -2,12 +2,10 @@ import { withSupabase } from "npm:@supabase/server@^1";
 
 // Last Wave account server: game-owned username/password accounts, PBKDF2 hashes,
 // self-issued session tokens, and cloud saves. Supabase Auth is not used.
-const VERSION = "v65";
-const USERNAME_RE = /^[A-Za-z0-9_]{4,20}$/;
-const PASSWORD_MIN_LENGTH = 8;
+// v66: 자체 가입·로그인·계정 삭제는 막고, 예전 계정을 게임 모음 계정으로 옮기는 hubImport 만 남긴다.
+const VERSION = "v66";
 const PASSWORD_MAX_LENGTH = 72;
 const PASSWORD_ITERATIONS = 180000;
-const SESSION_DAYS = 30;
 const MAX_PROFILE_BYTES = 300000;
 const LOGIN_WINDOW_SECONDS = 15 * 60;
 const MAX_FAILS_PER_ACCOUNT_IP = 10;
@@ -58,12 +56,6 @@ function base64UrlToBytes(value: string) {
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
   return bytes;
-}
-
-function randomToken(byteLength = 32) {
-  const bytes = new Uint8Array(byteLength);
-  crypto.getRandomValues(bytes);
-  return bytesToBase64Url(bytes);
 }
 
 async function sha256Hex(value: string) {
@@ -120,20 +112,6 @@ function accountPayload(token: string | null, account: any) {
   };
 }
 
-async function createSession(admin: any, accountId: string) {
-  const token = randomToken(32);
-  const tokenHash = await sha256Hex(token);
-  const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString();
-  const { error } = await admin
-    .from("game_account_sessions")
-    .insert({ token_hash: tokenHash, account_id: accountId, expires_at: expiresAt });
-  if (error) {
-    console.error("session create error", error);
-    throw new Error("SESSION_CREATE_FAILED");
-  }
-  return token;
-}
-
 async function readSession(admin: any, tokenValue: unknown) {
   const token = String(tokenValue ?? "");
   if (token.length < 32 || token.length > 256) return null;
@@ -183,127 +161,6 @@ async function recordLoginFailure(admin: any, keys: string[]) {
       p_window_seconds: LOGIN_WINDOW_SECONDS
     });
     if (error) console.error("rate limit record error", error);
-  }
-}
-
-async function removeExpiredSessions(admin: any) {
-  const { error } = await admin
-    .from("game_account_sessions")
-    .delete()
-    .lt("expires_at", new Date().toISOString());
-  if (error) console.error("expired session cleanup error", error);
-}
-
-async function handleSignup(admin: any, body: Record<string, unknown>) {
-  const username = cleanUsername(body.username);
-  const normalizedUsername = usernameKey(username);
-  const password = String(body.password ?? "");
-  if (!USERNAME_RE.test(username)) {
-    return apiError("USERNAME_INVALID", "아이디는 영문, 숫자, 밑줄(_)만 사용해 4~20자로 입력하세요.");
-  }
-  if (password.length < PASSWORD_MIN_LENGTH || password.length > PASSWORD_MAX_LENGTH) {
-    return apiError("PASSWORD_INVALID", `비밀번호는 ${PASSWORD_MIN_LENGTH}~${PASSWORD_MAX_LENGTH}자로 입력하세요.`);
-  }
-
-  let profile: Record<string, unknown>;
-  try {
-    profile = safeProfile(body.profile);
-  } catch {
-    return apiError("PROFILE_TOO_LARGE", "저장 데이터가 너무 큽니다.");
-  }
-
-  const existing = await admin.from("game_accounts").select("id").eq("username_key", normalizedUsername).maybeSingle();
-  if (existing.error) {
-    console.error("username duplicate check error", existing.error);
-    return apiError("SIGNUP_FAILED", "아이디 중복 확인을 처리하지 못했습니다.", 500);
-  }
-  if (existing.data) {
-    return apiError("USERNAME_TAKEN", "이미 사용 중인 아이디입니다. 다른 아이디로 다시 설정하세요.", 409);
-  }
-
-  const salt = randomToken(16);
-  const passwordHash = await derivePasswordHash(password, salt, PASSWORD_ITERATIONS);
-  const now = new Date().toISOString();
-  const { data: account, error } = await admin
-    .from("game_accounts")
-    .insert({
-      username,
-      username_key: normalizedUsername,
-      password_salt: salt,
-      password_hash: passwordHash,
-      password_iterations: PASSWORD_ITERATIONS,
-      profile,
-      profile_updated_at: profileTimestamp(profile),
-      last_login_at: now,
-      updated_at: now
-    })
-    .select("*")
-    .single();
-  if (error) {
-    console.error("signup error", error);
-    if (error.code === "23505") {
-      return apiError("USERNAME_TAKEN", "이미 사용 중인 아이디입니다. 다른 아이디로 다시 설정하세요.", 409);
-    }
-    return apiError("SIGNUP_FAILED", "계정을 생성하지 못했습니다.", 500);
-  }
-
-  try {
-    return jsonResponse(accountPayload(await createSession(admin, account.id), account));
-  } catch {
-    return apiError("SESSION_CREATE_FAILED", "계정은 생성되었지만 로그인 세션을 만들지 못했습니다.", 500);
-  }
-}
-
-async function handleLogin(admin: any, request: Request, body: Record<string, unknown>) {
-  const normalizedUsername = usernameKey(body.username);
-  const password = String(body.password ?? "");
-  const invalid = () => apiError("INVALID_CREDENTIALS", "아이디 또는 비밀번호가 올바르지 않습니다.", 401);
-  if (!normalizedUsername || !password || password.length > PASSWORD_MAX_LENGTH) return invalid();
-
-  // The account key includes the IP so a stranger cannot lock someone out.
-  const ip = clientIp(request);
-  const ipKey = `login-ip:${ip}`;
-  const accountKey = `login-account:${normalizedUsername}:${ip}`;
-  const retryAfter = Math.max(
-    await retryAfterSeconds(admin, ipKey, MAX_FAILS_PER_IP),
-    await retryAfterSeconds(admin, accountKey, MAX_FAILS_PER_ACCOUNT_IP)
-  );
-  if (retryAfter > 0) {
-    return apiError("TOO_MANY_ATTEMPTS", `로그인 시도가 너무 많습니다. ${Math.ceil(retryAfter / 60)}분 후 다시 시도하세요.`, 429);
-  }
-
-  const { data: account, error } = await admin
-    .from("game_accounts")
-    .select("*")
-    .eq("username_key", normalizedUsername)
-    .maybeSingle();
-  if (error) {
-    console.error("login account lookup error", error);
-    return apiError("LOGIN_FAILED", "로그인을 처리하지 못했습니다.", 500);
-  }
-  if (!account) {
-    await recordLoginFailure(admin, [ipKey, accountKey]);
-    return invalid();
-  }
-
-  const candidateHash = await derivePasswordHash(
-    password,
-    account.password_salt,
-    Number(account.password_iterations) || PASSWORD_ITERATIONS
-  );
-  if (!constantTimeEqual(candidateHash, account.password_hash)) {
-    await recordLoginFailure(admin, [ipKey, accountKey]);
-    return invalid();
-  }
-
-  const now = new Date().toISOString();
-  await admin.from("game_accounts").update({ last_login_at: now, updated_at: now }).eq("id", account.id);
-  await removeExpiredSessions(admin);
-
-  try {
-    return jsonResponse(accountPayload(await createSession(admin, account.id), account));
-  } catch {
-    return apiError("SESSION_CREATE_FAILED", "로그인 세션을 만들지 못했습니다.", 500);
   }
 }
 
@@ -365,23 +222,38 @@ async function handleSetNickname(admin: any, account: any, body: Record<string, 
   return jsonResponse({ ok: true, account: publicAccount(updated) });
 }
 
-async function handleDeleteAccount(admin: any, account: any, body: Record<string, unknown>) {
-  const confirmUsername = usernameKey(body.confirmUsername);
-  if (!confirmUsername || confirmUsername !== account.username_key) {
-    return apiError("DELETE_CONFIRM_MISMATCH", "현재 계정 아이디를 정확히 입력하세요.");
+// 예전 자체 계정의 주인이 아이디·비밀번호를 확인하면, 기록을 게임 모음 계정에 연결된 계정으로 옮기고 예전 계정을 지운다.
+// (2027-01-15 0시까지. 그 뒤에는 옮기지 않은 예전 계정이 자동으로 삭제된다.)
+async function handleHubImport(admin: any, request: Request, body: Record<string, unknown>) {
+  const hubToken = String(body.hubToken ?? "");
+  const { data: auth, error: authError } = await admin.auth.getUser(hubToken);
+  if (authError || !auth?.user) return apiError("HUB_LOGIN", "게임 모음 계정으로 먼저 로그인하세요.", 401);
+  const uid = auth.user.id;
+  const normalizedUsername = usernameKey(body.username);
+  const password = String(body.password ?? "");
+  const invalid = () => apiError("INVALID_CREDENTIALS", "예전 아이디 또는 비밀번호가 올바르지 않습니다.", 401);
+  if (!normalizedUsername || !password || password.length > PASSWORD_MAX_LENGTH) return invalid();
+  const ip = clientIp(request);
+  const ipKey = `import-ip:${ip}`, userKey = `import-user:${uid}`;
+  const retryAfter = Math.max(
+    await retryAfterSeconds(admin, ipKey, MAX_FAILS_PER_IP),
+    await retryAfterSeconds(admin, userKey, MAX_FAILS_PER_ACCOUNT_IP)
+  );
+  if (retryAfter > 0) return apiError("TOO_MANY_ATTEMPTS", `시도가 너무 많습니다. ${Math.ceil(retryAfter / 60)}분 후 다시 시도하세요.`, 429);
+  const { data: account } = await admin.from("game_accounts").select("*").eq("username_key", normalizedUsername).maybeSingle();
+  if (!account) { await recordLoginFailure(admin, [ipKey, userKey]); return invalid(); }
+  const candidateHash = await derivePasswordHash(password, account.password_salt, Number(account.password_iterations) || PASSWORD_ITERATIONS);
+  if (!constantTimeEqual(candidateHash, account.password_hash)) { await recordLoginFailure(admin, [ipKey, userKey]); return invalid(); }
+  const { data, error } = await admin.rpc("hub_lw_merge", { p_uid: uid, p_old: account.id });
+  if (error) {
+    const m = String(error.message || "");
+    if (m.includes("already")) return apiError("ALREADY_LINKED", "이미 게임 모음 계정에 연결된 계정이에요.", 409);
+    if (m.includes("no link")) return apiError("HUB_LOGIN", "게임 모음 계정으로 먼저 로그인하세요.", 401);
+    if (m.includes("closed")) return apiError("IMPORT_CLOSED", "예전 계정을 옮기는 기간이 끝났어요.", 410);
+    console.error("hub import error", error);
+    return apiError("IMPORT_FAILED", "기록을 옮기지 못했습니다.", 500);
   }
-  const rankingDelete = await admin.from("rankings").delete().eq("player_id", account.id);
-  if (rankingDelete.error) {
-    console.error("ranking delete error", rankingDelete.error);
-    return apiError("ACCOUNT_DELETE_FAILED", "계정의 랭킹 기록을 삭제하지 못했습니다.", 500);
-  }
-  // game_account_sessions rows go with the account through ON DELETE CASCADE.
-  const accountDelete = await admin.from("game_accounts").delete().eq("id", account.id);
-  if (accountDelete.error) {
-    console.error("account delete error", accountDelete.error);
-    return apiError("ACCOUNT_DELETE_FAILED", "계정을 삭제하지 못했습니다.", 500);
-  }
-  return jsonResponse({ ok: true });
+  return jsonResponse(data);
 }
 
 export default {
@@ -405,8 +277,11 @@ export default {
     if (action === "health") {
       return jsonResponse({ ok: true, version: VERSION, service: "last-wave-accounts" });
     }
-    if (action === "signup") return handleSignup(admin, body);
-    if (action === "login") return handleLogin(admin, request, body);
+    // 자체 계정은 더 이상 만들거나 로그인하지 않는다. 게임 모음 계정으로만 (hub-lw-session).
+    if (action === "signup" || action === "login") {
+      return apiError("HUB_ONLY", "이제 게임 모음 계정으로만 가입·로그인할 수 있어요.", 410);
+    }
+    if (action === "hubImport") return handleHubImport(admin, request, body);
 
     const session = await readSession(admin, body.token);
     if (!session) {
@@ -421,7 +296,9 @@ export default {
       await admin.from("game_account_sessions").delete().eq("token_hash", session.tokenHash);
       return jsonResponse({ ok: true });
     }
-    if (action === "deleteAccount") return handleDeleteAccount(admin, account, body);
+    if (action === "deleteAccount") {
+      return apiError("HUB_ONLY", "계정 관리는 게임 모음 계정 화면에서 해요.", 410);
+    }
 
     return apiError("UNKNOWN_ACTION", "지원하지 않는 계정 요청입니다.", 404);
   })
