@@ -55,4 +55,46 @@
       button.disabled=false;
     }
   };
+
+  // v130 관리자만: 아직 옮기지 않은 예전 계정의 비밀번호를 새로 정해 줌 (주인이 그 비밀번호로 옮기기)
+  const admin=document.createElement("div");
+  admin.id="lwAdminResetBox";
+  admin.hidden=true;
+  admin.style.cssText=box.style.cssText;
+  admin.innerHTML=
+    '<b>🛡 관리자: 예전 계정 비밀번호 초기화</b>'+
+    '<p style="margin:6px 0 10px;font-size:.9em;opacity:.85">비밀번호를 잊은 사람의 예전 아이디에 새 비밀번호를 정해 주면, 그 사람이 새 비밀번호로 기록을 옮길 수 있어요. (아직 옮기지 않은 예전 계정만)</p>'+
+    '<div class="account-grid">'+
+    '<input id="lwAdminUser" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="20" placeholder="예전 아이디">'+
+    '<input id="lwAdminPw" type="text" autocomplete="off" maxlength="72" placeholder="새 비밀번호 (6자 이상)">'+
+    '</div>'+
+    '<div class="account-actions"><button id="lwAdminButton" class="btn" type="button">비밀번호 초기화</button></div>'+
+    '<div id="lwAdminMsg" class="account-field-status"></div>';
+  box.insertAdjacentElement("afterend",admin);
+  let adminChecked=null;
+  const adminRefresh=async()=>{
+    if(!loggedIn()||!Hub.amAdmin){ admin.hidden=true; adminChecked=null; return; }
+    const uid=Hub.user()&&Hub.user().id;
+    if(adminChecked===uid) return;
+    adminChecked=uid;
+    admin.hidden=!(await Hub.amAdmin());
+  };
+  adminRefresh();
+  setInterval(adminRefresh,1500);
+  $id("lwAdminButton").onclick=async()=>{
+    const msg=$id("lwAdminMsg"), user=$id("lwAdminUser").value.trim(), pw=$id("lwAdminPw").value;
+    if(!user||pw.length<6){ msg.textContent="아이디와 6자 이상의 새 비밀번호를 넣어 주세요."; return; }
+    if(!confirm(`예전 계정 '${user}'의 비밀번호를 새로 정할까요?`)) return;
+    const button=$id("lwAdminButton");
+    button.disabled=true; msg.textContent="바꾸는 중...";
+    try{
+      const r=await Hub.resetLastWavePassword(user,pw);
+      if(r&&r.ok){ msg.textContent=`'${r.username}' 계정의 비밀번호를 바꿨어요. 주인에게 새 비밀번호를 알려 주세요.`; $id("lwAdminPw").value=""; }
+      else msg.textContent=(r&&r.message)||"바꾸지 못했어요.";
+    }catch(e){
+      msg.textContent="바꾸지 못했어요. (관리자만 할 수 있어요)";
+    }finally{
+      button.disabled=false;
+    }
+  };
 })();

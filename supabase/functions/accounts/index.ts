@@ -3,7 +3,7 @@ import { withSupabase } from "npm:@supabase/server@^1";
 // Last Wave account server: game-owned username/password accounts, PBKDF2 hashes,
 // self-issued session tokens, and cloud saves. Supabase Auth is not used.
 // v66: 자체 가입·로그인·계정 삭제는 막고, 예전 계정을 게임 모음 계정으로 옮기는 hubImport 만 남긴다.
-const VERSION = "v66";
+const VERSION = "v67";
 const PASSWORD_MAX_LENGTH = 72;
 const PASSWORD_ITERATIONS = 180000;
 const MAX_PROFILE_BYTES = 300000;
@@ -256,6 +256,29 @@ async function handleHubImport(admin: any, request: Request, body: Record<string
   return jsonResponse(data);
 }
 
+// 관리자(게임 모음 관리자)가 아직 옮기지 않은 예전 계정의 비밀번호를 새로 정해 준다 → 주인이 그 비밀번호로 옮기기.
+async function handleAdminResetPassword(admin: any, body: Record<string, unknown>) {
+  const { data: auth, error: authError } = await admin.auth.getUser(String(body.hubToken ?? ""));
+  if (authError || !auth?.user) return apiError("HUB_LOGIN", "게임 모음 계정으로 먼저 로그인하세요.", 401);
+  const { data: isAdmin } = await admin.rpc("hub_is_admin_uid", { p_uid: auth.user.id });
+  if (isAdmin !== true) return apiError("ADMIN_ONLY", "관리자만 할 수 있어요.", 403);
+  if (Date.now() >= Date.parse("2027-01-15T00:00:00+09:00")) return apiError("IMPORT_CLOSED", "예전 계정을 옮기는 기간이 끝났어요.", 410);
+  const password = String(body.newPassword ?? "");
+  if (password.length < 6 || password.length > PASSWORD_MAX_LENGTH) return apiError("PASSWORD_INVALID", "새 비밀번호는 6~72자로 정해 주세요.");
+  const { data: account } = await admin.from("game_accounts").select("id,username").eq("username_key", usernameKey(body.username)).maybeSingle();
+  if (!account) return apiError("NOT_FOUND", "그 아이디의 예전 계정이 없어요.", 404);
+  const { data: link } = await admin.from("hub_game_links").select("user_id").eq("game", "last-wave").eq("ref", account.id).maybeSingle();
+  if (link) return apiError("ALREADY_LINKED", "이미 게임 모음 계정에 연결된 계정이라 초기화할 필요가 없어요.", 409);
+  const salt = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16)));
+  const hash = await derivePasswordHash(password, salt, PASSWORD_ITERATIONS);
+  const { error } = await admin.from("game_accounts")
+    .update({ password_salt: salt, password_hash: hash, password_iterations: PASSWORD_ITERATIONS, updated_at: new Date().toISOString() })
+    .eq("id", account.id);
+  if (error) { console.error("admin reset error", error); return apiError("RESET_FAILED", "비밀번호를 바꾸지 못했어요.", 500); }
+  await admin.from("game_account_sessions").delete().eq("account_id", account.id);
+  return jsonResponse({ ok: true, username: account.username });
+}
+
 export default {
   fetch: withSupabase({ auth: "none" }, async (request, context) => {
     const admin = context.supabaseAdmin;
@@ -282,6 +305,7 @@ export default {
       return apiError("HUB_ONLY", "이제 게임 모음 계정으로만 가입·로그인할 수 있어요.", 410);
     }
     if (action === "hubImport") return handleHubImport(admin, request, body);
+    if (action === "adminResetPassword") return handleAdminResetPassword(admin, body);
 
     const session = await readSession(admin, body.token);
     if (!session) {
