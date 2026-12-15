@@ -24816,7 +24816,27 @@ function setAccountIdError(message=""){
   if(mobileAccountStatus) mobileAccountStatus.textContent=message;
 }
 
+// 예전 방식 로그인이거나 통합 계정이 바뀌었으면 저장된 로그인을 쓰지 않는다.
+function hubTokenValid(){
+  if(!window.Hub) return true;
+  const user=Hub.user();
+  return Boolean(user&&localStorage.getItem("lastwave-hub-user")===user.id);
+}
+async function hubConnect(){
+  const data=await Hub.lastWave();
+  if(!Number(data.profileUpdatedAt)&&!Object.keys(data.profile||{}).length){
+    data.profile=cloudProfilePayload();
+    data.profileUpdatedAt=Date.now();
+    await accountRequest("saveProfile",{profile:{...data.profile,updatedAt:data.profileUpdatedAt}},{token:data.token});
+  }
+  localStorage.setItem("lastwave-hub-user",Hub.user().id);
+  storeAccountToken(data.token);
+  applyCustomAccountPayload(data);
+  return data;
+}
+
 function readStoredAccountToken(){
+  if(!hubTokenValid()) return "";
   if(accountAutoLoginEnabled){
     return localStorage.getItem(ACCOUNT_LOCAL_SESSION_KEY)||sessionStorage.getItem(ACCOUNT_TAB_SESSION_KEY)||"";
   }
@@ -25222,9 +25242,9 @@ accountSignIn=async function(){
     setAccountIdError("");
     updateAccountStatus("로그인 중...","syncing");
 
-    const data=await accountRequest("login",{username,password},{auth:false});
-    storeAccountToken(data.token);
-    applyCustomAccountPayload(data);
+    if(!window.Hub) throw new Error("계정 서버에 연결하지 못했습니다.");
+    await Hub.login(username,password);
+    const data=await hubConnect();
 
     if(ui.accountUsernameInput) ui.accountUsernameInput.value=data.account.username;
     if(mobileAccountUsernameInput) mobileAccountUsernameInput.value=data.account.username;
@@ -25241,25 +25261,14 @@ accountSignUp=async function(){
     requireOnline();
     const {username,password}=readAccountCredentials();
 
-    if(!/^[A-Za-z0-9_]{4,20}$/.test(username)){
-      const message="아이디는 영문, 숫자, 밑줄(_)만 사용해 4~20자로 입력하세요.";
-      setAccountIdError(message);
-      throw new Error(message);
-    }
-    if(password.length<6) throw new Error("비밀번호는 6자 이상 입력하세요.");
-
+    if(!window.Hub) throw new Error("계정 서버에 연결하지 못했습니다.");
     setAccountIdError("");
     updateAccountStatus("계정 생성 중...","syncing");
 
     try{
-      const data=await accountRequest("signup",{
-        username,
-        password,
-        profile:cloudProfilePayload()
-      },{auth:false});
+      await Hub.signup(username,password);
+      const data=await hubConnect();
 
-      storeAccountToken(data.token);
-      applyCustomAccountPayload(data);
       if(ui.accountUsernameInput) ui.accountUsernameInput.value=data.account.username;
       if(mobileAccountUsernameInput) mobileAccountUsernameInput.value=data.account.username;
       if(ui.accountPasswordInput) ui.accountPasswordInput.value="";
@@ -25268,7 +25277,7 @@ accountSignUp=async function(){
       updateAccountStatus(`계정 생성 완료 · ${data.account.username} · 이제 닉네임을 한 번 설정하세요.`,"ok");
       return true;
     }catch(error){
-      if(error?.code==="USERNAME_TAKEN") setAccountIdError("이미 사용 중인 아이디입니다. 다른 아이디로 다시 설정하세요.");
+      if(error?.code==="taken") setAccountIdError("이미 사용 중인 아이디입니다. 다른 아이디로 다시 설정하세요.");
       throw error;
     }
   });
@@ -25293,6 +25302,7 @@ accountSignOut=async function(){
     if(currentAccountToken){
       try{await accountRequest("logout");}catch(error){console.warn("원격 로그아웃 처리 지연",error);}
     }
+    if(window.Hub) await Hub.logout();
     clearCustomAccountSession("로그아웃 완료 · 이 기기의 로컬 진행도는 유지됩니다.");
     return true;
   });
@@ -28492,6 +28502,11 @@ openMobileTextPortal=function(target){
 initializeAccountSync=async function(){
   syncAutoLoginToggleUi();
   currentAccountToken=readStoredAccountToken();
+
+  if(!currentAccountToken&&!guestModeActive&&window.Hub&&Hub.user()&&navigator.onLine){
+    try{await hubConnect();updateAccountStatus(`통합 계정으로 로그인 · ${accountDisplayName()}`,"ok");return;}
+    catch(error){console.warn("통합 계정 연결 실패",error);}
+  }
 
   if(!currentAccountToken){
     currentAccountUser=null;
