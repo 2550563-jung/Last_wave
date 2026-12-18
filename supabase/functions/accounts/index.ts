@@ -3,7 +3,7 @@ import { withSupabase } from "npm:@supabase/server@^1";
 // Last Wave account server: game-owned username/password accounts, PBKDF2 hashes,
 // self-issued session tokens, and cloud saves. Supabase Auth is not used.
 // v66: 자체 가입·로그인·계정 삭제는 막고, 예전 계정을 게임 모음 계정으로 옮기는 hubImport 만 남긴다.
-const VERSION = "v67";
+const VERSION = "v68";
 const PASSWORD_MAX_LENGTH = 72;
 const PASSWORD_ITERATIONS = 180000;
 const MAX_PROFILE_BYTES = 300000;
@@ -95,7 +95,7 @@ function safeProfile(value: unknown) {
 }
 
 function publicAccount(account: any) {
-  return { id: account.id, username: account.username, nickname: account.nickname ?? null };
+  return { id: account.id, username: account.username, nickname: account.nickname ?? null, nicknameChangedAt: account.nickname_changed_at ?? null };
 }
 
 function profileTimestamp(profile: Record<string, unknown>) {
@@ -184,15 +184,24 @@ async function handleSaveProfile(admin: any, account: any, body: Record<string, 
 }
 
 async function handleSetNickname(admin: any, account: any, body: Record<string, unknown>) {
-  if (account.nickname) {
-    return apiError("NICKNAME_LOCKED", `이 계정의 닉네임은 이미 "${account.nickname}"(으)로 설정되어 변경할 수 없습니다.`, 409);
-  }
+  // v68: 닉네임은 처음 설정 뒤에도 7일에 한 번 바꿀 수 있다. 바꾸면 내 랭킹 기록의 이름도 같이 바뀐다.
+  const COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
   const nickname = cleanNickname(body.nickname);
   const normalizedNickname = nicknameKey(nickname);
   if (nickname.length < 2 || nickname.length > 16) {
     return apiError("NICKNAME_INVALID", "닉네임은 2~16자로 입력하세요.");
   }
-  const duplicate = await admin.from("game_accounts").select("id").eq("nickname_key", normalizedNickname).maybeSingle();
+  if (account.nickname && account.nickname === nickname) {
+    return apiError("NICKNAME_SAME", "지금 닉네임과 같아요.");
+  }
+  if (account.nickname && account.nickname_changed_at) {
+    const next = Date.parse(account.nickname_changed_at) + COOLDOWN_MS;
+    if (Date.now() < next) {
+      const days = Math.ceil((next - Date.now()) / 86400000);
+      return apiError("NICKNAME_COOLDOWN", `닉네임은 7일에 한 번 바꿀 수 있어요. ${days}일 뒤에 다시 바꿀 수 있어요.`, 429);
+    }
+  }
+  const duplicate = await admin.from("game_accounts").select("id").eq("nickname_key", normalizedNickname).neq("id", account.id).maybeSingle();
   if (duplicate.error) {
     console.error("nickname duplicate check error", duplicate.error);
     return apiError("NICKNAME_SAVE_FAILED", "닉네임 중복 확인을 처리하지 못했습니다.", 500);
@@ -201,14 +210,14 @@ async function handleSetNickname(admin: any, account: any, body: Record<string, 
     return apiError("NICKNAME_TAKEN", "이미 사용 중인 닉네임입니다. 다른 닉네임으로 다시 설정하세요.", 409);
   }
 
-  // The null filter keeps concurrent requests to a single first-time update.
-  const { data: updated, error } = await admin
+  const now = new Date().toISOString();
+  let query = admin
     .from("game_accounts")
-    .update({ nickname, nickname_key: normalizedNickname, updated_at: new Date().toISOString() })
-    .eq("id", account.id)
-    .is("nickname", null)
-    .select("*")
-    .maybeSingle();
+    .update({ nickname, nickname_key: normalizedNickname, nickname_changed_at: account.nickname ? now : null, updated_at: now })
+    .eq("id", account.id);
+  // 동시에 두 번 바꾸는 요청은 하나만 통과
+  query = account.nickname ? query.eq("nickname", account.nickname) : query.is("nickname", null);
+  const { data: updated, error } = await query.select("*").maybeSingle();
   if (error) {
     console.error("nickname save error", error);
     if (error.code === "23505") {
@@ -217,7 +226,13 @@ async function handleSetNickname(admin: any, account: any, body: Record<string, 
     return apiError("NICKNAME_SAVE_FAILED", "닉네임을 설정하지 못했습니다.", 500);
   }
   if (!updated) {
-    return apiError("NICKNAME_LOCKED", "이 계정은 이미 닉네임이 설정되어 변경할 수 없습니다.", 409);
+    return apiError("NICKNAME_SAVE_FAILED", "닉네임이 방금 바뀌었어요. 화면을 새로 고친 뒤 다시 해 보세요.", 409);
+  }
+  if (account.nickname) {
+    for (const table of ["rankings", "last_wave_season_rankings", "last_wave_weekly_rankings"]) {
+      const r = await admin.from(table).update({ nickname }).eq("player_id", account.id);
+      if (r.error) console.error("ranking nickname sync error", table, r.error);
+    }
   }
   return jsonResponse({ ok: true, account: publicAccount(updated) });
 }
